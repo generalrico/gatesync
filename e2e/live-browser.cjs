@@ -1,0 +1,50 @@
+// npm run build, then npm run test:live (requires Playwright and Chromium).
+const {chromium}=require('playwright');
+const assert=require('node:assert/strict');
+(async()=>{
+  const {createGateSync}=await import('../server/index.mjs');
+  const server=createGateSync({password:'browser-test-password',dbPath:':memory:'});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const url=`http://127.0.0.1:${server.address().port}`;
+  const browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH||undefined,args:['--no-sandbox']});
+  try {
+    const user=await browser.newContext({viewport:{width:390,height:844},acceptDownloads:true});
+    const admin=await browser.newContext({viewport:{width:1280,height:900},acceptDownloads:true});
+    const second=await browser.newContext();
+    const attendee=await user.newPage(), desk=await admin.newPage(), gate=await second.newPage();
+    const errors=[];for(const page of [attendee,desk,gate])page.on('pageerror',err=>errors.push(err.message));
+    await desk.goto(url+'/#/admin');
+    await desk.getByLabel('Admin password').fill('browser-test-password');
+    await desk.getByRole('button',{name:'Sign in',exact:true}).click();
+    await desk.getByText('No registrations yet.',{exact:false}).waitFor();
+    await attendee.goto(url);
+    await attendee.getByLabel('Full name').fill('Rico Browser Test');
+    await attendee.getByLabel('Email address').fill('browser@example.com');
+    await attendee.getByRole('button',{name:'Register & get my ticket'}).click();
+    await attendee.getByText('Ready for entry',{exact:true}).waitFor();
+    await desk.getByText('Rico Browser Test',{exact:true}).waitFor();
+    const credential=await attendee.evaluate(()=>JSON.parse(localStorage.getItem('gatesync-ticket')));
+    assert.equal(await attendee.locator('.live-ticket svg').count(),1);
+    console.log('PASS: registration appears on a separate admin session; attendee receives QR and ticket ID');
+    await gate.goto(url+'/#/admin');await gate.getByLabel('Admin password').fill('browser-test-password');await gate.getByRole('button',{name:'Sign in',exact:true}).click();await gate.getByText('Rico Browser Test',{exact:true}).waitFor();
+    await desk.getByLabel('Gate name').fill('Gate A');
+    await desk.getByRole('button',{name:'Scan / enter ticket ID',exact:true}).click();
+    await desk.getByLabel('Ticket ID',{exact:true}).fill(credential.ticketId);
+    await desk.getByRole('button',{name:'Submit',exact:true}).click();
+    await desk.getByText('Check-in successful',{exact:true}).waitFor();
+    await attendee.getByText('Checked in ✓',{exact:true}).waitFor();
+    await gate.getByRole('button',{name:'Admitted',exact:true}).waitFor();
+    console.log('PASS: manual ticket entry updates attendee status and another gate automatically');
+    await desk.getByRole('button',{name:'Scan / enter ticket ID',exact:true}).click();await desk.getByLabel('Ticket ID',{exact:true}).fill(credential.ticketId);await desk.getByRole('button',{name:'Submit',exact:true}).click();await desk.getByRole('heading',{name:'Already checked in',exact:true}).waitFor();
+    assert.equal(await desk.locator('.live-stats strong').nth(1).innerText(),'1');
+    const downloaded=desk.waitForEvent('download');await desk.getByRole('button',{name:'Export CSV'}).click();assert.equal((await downloaded).suggestedFilename(),'GateSync-attendance.csv');
+    await attendee.reload();await attendee.getByText('Checked in ✓',{exact:true}).waitFor();
+    await user.setOffline(true);await attendee.getByText('Disconnected · Last known status only',{exact:true}).waitFor({timeout:15000});await user.setOffline(false);await attendee.getByText('Connected · Updates automatically',{exact:true}).waitFor();
+    console.log('PASS: duplicates blocked, CSV exported, ticket persists, disconnect and recovery are visible');
+    await attendee.getByRole('button',{name:'Use another ticket'}).click();await attendee.getByText('Open a saved ticket',{exact:true}).click();await attendee.getByLabel('Ticket ID',{exact:true}).fill(credential.ticketId);await attendee.getByLabel('Recovery key',{exact:true}).fill(credential.accessToken);await attendee.getByRole('button',{name:'Open my ticket',exact:true}).click();await attendee.getByText('Checked in ✓',{exact:true}).waitFor();
+    assert.equal(await attendee.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    await desk.reload();await desk.getByRole('heading',{name:'The whole event. In sync.'}).waitFor();await desk.getByRole('button',{name:'Sign out',exact:true}).click();await desk.getByRole('button',{name:'Sign in',exact:true}).waitFor();
+    assert.deepEqual(errors,[]);
+    console.log('PASS: saved-ticket recovery, mobile layout, admin session and logout; no browser errors');
+  } finally {await browser.close();await new Promise(resolve=>server.close(resolve));}
+})().catch(err=>{console.error(err);process.exit(1);});

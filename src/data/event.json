@@ -1,0 +1,27 @@
+{
+  "eventId": "EVT-2025-GATESYNC",
+  "name": "GateSync Annual Conference 2025",
+  "date": "2025-09-20",
+  "guests": [
+    { "ticketId": "TKT-001", "name": "Alice Hartman" },
+    { "ticketId": "TKT-002", "name": "Benjamin Torres" },
+    { "ticketId": "TKT-003", "name": "Clara Nguyen" },
+    { "ticketId": "TKT-004", "name": "David Okonkwo" },
+    { "ticketId": "TKT-005", "name": "Elena Vasquez" },
+    { "ticketId": "TKT-006", "name": "Franklin Mwangi" },
+    { "ticketId": "TKT-007", "name": "Grace Lindqvist" },
+    { "ticketId": "TKT-008", "name": "Henry Beaumont" },
+    { "ticketId": "TKT-009", "name": "Isabel Ferreira" },
+    { "ticketId": "TKT-010", "name": "James Oduya" },
+    { "ticketId": "TKT-011", "name": "Kaito Yamamoto" },
+    { "ticketId": "TKT-012", "name": "Layla Mansouri" },
+    { "ticketId": "TKT-013", "name": "Marcus Patel" },
+    { "ticketId": "TKT-014", "name": "Nadia Kowalski" },
+    { "ticketId": "TKT-015", "name": "Omar Diallo" },
+    { "ticketId": "TKT-016", "name": "Priya Subramaniam" },
+    { "ticketId": "TKT-017", "name": "Quinn Ashford" },
+    { "ticketId": "TKT-018", "name": "Rosa Delgado" },
+    { "ticketId": "TKT-019", "name": "Samuel Eriksson" },
+    { "ticketId": "TKT-020", "name": "Tanya Obi" }
+  ]
+}
