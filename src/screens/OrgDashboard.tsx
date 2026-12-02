@@ -2,6 +2,9 @@ import { useEffect, useState, useCallback } from 'react';import { Link, useNavig
 import { events, auth } from '../api';
 import { useAuth } from '../context/AuthContext';
 import type { Event } from '../types';
+import { useCardSpotlight } from '../hooks/useCardSpotlight';
+import CopyButton from '../components/CopyButton';
+import { TicketIcon } from '../components/GsIcons';
 
 export default function OrgDashboard() {
   const { user, setUser } = useAuth();
@@ -29,13 +32,6 @@ export default function OrgDashboard() {
     navigate('/');
   }
 
-  const registrationLink = (eventId: string) =>
-    `${window.location.origin}/register/${eventId}`;
-
-  function copyLink(eventId: string) {
-    void navigator.clipboard.writeText(registrationLink(eventId));
-  }
-
   return (
     <div className="page-layout">
       <header className="app-header">
@@ -61,6 +57,9 @@ export default function OrgDashboard() {
           <div className="loading-state"><span className="spinner" /> Loading events…</div>
         ) : eventList.length === 0 ? (
           <div className="empty-state">
+            <div className="empty-state-icon">
+              <TicketIcon size={56} />
+            </div>
             <p>You have no events yet.</p>
             <Link to="/events/new" className="btn btn-primary">Create your first event</Link>
           </div>
@@ -71,7 +70,6 @@ export default function OrgDashboard() {
                 key={ev.eventId}
                 event={ev}
                 isOwner={ev.organiserId === user?.userId}
-                onCopyLink={() => copyLink(ev.eventId)}
               />
             ))}
           </div>
@@ -81,11 +79,12 @@ export default function OrgDashboard() {
   );
 }
 
-function EventCard({ event: ev, isOwner, onCopyLink }: { event: Event; isOwner: boolean; onCopyLink: () => void }) {
+function EventCard({ event: ev, isOwner }: { event: Event; isOwner: boolean }) {
+  const ref = useCardSpotlight<HTMLElement>();
   const checkinPct = ev.registeredCount > 0 ? Math.round((ev.checkedInCount / ev.registeredCount) * 100) : 0;
 
   return (
-    <article className="event-card card">
+    <article ref={ref} className="event-card card has-spotlight">
       <div className="event-card-header">
         <div>
           <h2>{ev.title}</h2>
@@ -118,6 +117,11 @@ function EventCard({ event: ev, isOwner, onCopyLink }: { event: Event; isOwner: 
           <span>Arrived</span>
         </div>
       </div>
+      {ev.registeredCount > 0 && (
+        <div className="progress-bar" aria-label={`${checkinPct}% of registered guests have arrived`}>
+          <div className="progress-bar-fill" style={{width: `${checkinPct}%`}} />
+        </div>
+      )}
 
       <div className="event-card-actions">
         <Link to={`/events/${ev.eventId}/manage`} className="btn btn-primary btn-sm">
@@ -126,9 +130,7 @@ function EventCard({ event: ev, isOwner, onCopyLink }: { event: Event; isOwner: 
         <Link to={`/events/${ev.eventId}/checkin`} className="btn btn-teal btn-sm">
           Check-in screen
         </Link>
-        <button className="btn btn-secondary btn-sm" onClick={onCopyLink}>
-          Copy reg link
-        </button>
+        <CopyButton label="Copy reg link" text={`${window.location.origin}/register/${ev.eventId}`} />
         {isOwner && (
           <Link to={`/events/${ev.eventId}/edit`} className="btn btn-secondary btn-sm">
             Edit

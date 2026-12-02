@@ -1,8 +1,8 @@
 # GateSync automated test report
 
-Generated: 2026-12-02T00:05:28.770Z
+Generated: 2026-12-02T08:59:14.118Z
 
-Tests: 37 passed, 0 failed, 0 pending.
+Tests: 40 passed, 0 failed, 0 pending.
 
 | Test | Result |
 | --- | --- |
@@ -43,5 +43,8 @@ Tests: 37 passed, 0 failed, 0 pending.
 | Import validation rejects multi-frame data without a snapshot identity | passed |
 | registers an attendee, shows them in admin, and updates the ticket after a camera callback | passed |
 | shows a disconnection and recovers an existing ticket on the next automatic refresh | passed |
+| pauses when offscreen or hidden, honours reduced motion, and releases observers | passed |
+| shows Copied only after the clipboard write succeeds | passed |
+| reports clipboard failure without claiming the link was copied | passed |
 
 This report covers automated data integrity tests. Browser smoke checks and physical-device checks are documented in VALIDATION.md.

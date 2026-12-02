@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
+import CopyButton from '../components/CopyButton';
 import { events } from '../api';
 import { useAuth } from '../context/AuthContext';
 import type { Event, Registration, StaffInvite, StaffMember } from '../types';
@@ -17,7 +18,6 @@ export default function EventManagePage() {
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
   const [connected, setConnected] = useState(false);
-  const [copiedInvite, setCopiedInvite] = useState('');
 
   const isOwner = ev?.organiserId === user?.userId;
   const inviteLink = (token: string) => `${window.location.origin}/invite/${token}`;
@@ -81,12 +81,6 @@ export default function EventManagePage() {
     } catch (err) {
       setError((err as Error).message);
     }
-  }
-
-  function copyInvite(token: string) {
-    void navigator.clipboard.writeText(inviteLink(token));
-    setCopiedInvite(token);
-    setTimeout(() => setCopiedInvite(''), 2000);
   }
 
   function exportCSV() {
@@ -163,12 +157,7 @@ export default function EventManagePage() {
           <p className="text-muted">Share this link with attendees.</p>
           <div className="copy-row">
             <code className="copy-url">{`${window.location.origin}/register/${eventId}`}</code>
-            <button
-              className="btn btn-secondary btn-sm"
-              onClick={() => void navigator.clipboard.writeText(`${window.location.origin}/register/${eventId}`)}
-            >
-              Copy
-            </button>
+            <CopyButton text={`${window.location.origin}/register/${eventId}`} />
           </div>
           <p className={`badge ${ev.regOpen ? 'badge-success' : 'badge-muted'} mt-2`}>
             {ev.regOpen ? 'Registration is open' : 'Registration is closed'}
@@ -249,12 +238,7 @@ export default function EventManagePage() {
                     </div>
                     {!inv.revokedAt && (
                       <div className="invite-actions">
-                        <button
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => copyInvite(inv.token)}
-                        >
-                          {copiedInvite === inv.token ? 'Copied!' : 'Copy'}
-                        </button>
+                        <CopyButton text={inviteLink(inv.token)} />
                         <button
                           className="btn btn-danger btn-sm"
                           onClick={() => revokeInvite(inv.token)}

@@ -5,6 +5,7 @@ import { useAuth } from '../context/AuthContext';
 import type { Event, Registration } from '../types';
 import type { ApiError } from '../api';
 import { QRCodeSVG } from 'qrcode.react';
+import { CalendarIcon, PinIcon } from '../components/GsIcons';
 
 export default function RegisterPage() {
   const { eventId } = useParams<{ eventId: string }>();
@@ -73,8 +74,19 @@ export default function RegisterPage() {
         <section className="register-card card">
           <h1>{ev.title}</h1>
           <div className="event-details">
-            <p><strong>Date:</strong> {new Date(ev.date).toLocaleDateString('en-GB', {weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'})}{ev.time && ` at ${ev.time}`}</p>
-            {ev.venue && <p><strong>Venue:</strong> {ev.venue}</p>}
+            <div className="event-details-row">
+              <CalendarIcon size={16} style={{color: 'var(--violet)', flexShrink: 0}} />
+              <span>
+                {new Date(ev.date).toLocaleDateString('en-GB', {weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'})}
+                {ev.time && ` at ${ev.time}`}
+              </span>
+            </div>
+            {ev.venue && (
+              <div className="event-details-row">
+                <PinIcon size={16} style={{color: 'var(--violet)', flexShrink: 0}} />
+                <span>{ev.venue}</span>
+              </div>
+            )}
             {ev.description && <p className="event-description">{ev.description}</p>}
           </div>
 
@@ -87,31 +99,40 @@ export default function RegisterPage() {
 
         {/* Registration / ticket */}
         {registration ? (
-          <section className="register-card card ticket-display">
-            <div className="ticket-header">
-              <span className="ticket-eyebrow">ADMIT ONE</span>
-              <h2>You're registered!</h2>
-            </div>
-            <div className="ticket-qr">
-              <QRCodeSVG value={registration.ticketId} size={220} marginSize={4} />
-            </div>
-            <code className="ticket-id">{registration.ticketId}</code>
-            <div className={`ticket-status ${registration.checkedInAt ? 'admitted' : ''}`}>
-              {registration.checkedInAt ? (
-                <>
-                  <strong>✓ Checked in</strong>
-                  <p>{registration.checkInGate} · {new Date(registration.checkedInAt).toLocaleString()}</p>
-                </>
-              ) : (
-                <>
-                  <strong>Ready for entry</strong>
-                  <p>Show this QR code or ticket ID at the gate.</p>
-                </>
-              )}
-            </div>
-            <div className="ticket-actions">
-              <button className="btn btn-secondary" onClick={() => window.print()}>Print ticket</button>
-              <Link to="/tickets" className="btn btn-secondary">All my tickets</Link>
+          <section className="register-card">
+            <div className="ticket-pass">
+              <div className="ticket-pass-header">
+                <div>
+                  <span className="ticket-eyebrow">Admit One</span>
+                  <p className="ticket-pass-title">{ev.title}</p>
+                </div>
+                <span className={`badge ${registration.checkedInAt ? 'badge-success' : 'badge-violet'}`}>
+                  {registration.checkedInAt ? 'Checked in' : 'Registered'}
+                </span>
+              </div>
+              <div className="ticket-pass-body">
+                <div className="ticket-qr">
+                  <QRCodeSVG value={registration.ticketId} size={200} marginSize={2} />
+                </div>
+                <code className="ticket-id">{registration.ticketId}</code>
+                <div className={`ticket-status ${registration.checkedInAt ? 'admitted' : ''}`}>
+                  {registration.checkedInAt ? (
+                    <>
+                      <strong>Checked in</strong>
+                      <p>{registration.checkInGate} · {new Date(registration.checkedInAt).toLocaleString()}</p>
+                    </>
+                  ) : (
+                    <>
+                      <strong>Ready for entry</strong>
+                      <p>Show this QR code or ticket ID at the gate.</p>
+                    </>
+                  )}
+                </div>
+              </div>
+              <div className="ticket-pass-footer">
+                <button className="btn btn-secondary btn-sm" onClick={() => window.print()}>Print ticket</button>
+                <Link to="/tickets" className="btn btn-secondary btn-sm">All my tickets</Link>
+              </div>
             </div>
           </section>
         ) : (

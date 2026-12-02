@@ -121,35 +121,46 @@ export default function AttendeeDashboard() {
         {selected && (
           <div className="modal-overlay" onClick={() => setSelected(null)}>
             <div className="modal-content ticket-modal" onClick={e => e.stopPropagation()}>
-              <button className="modal-close" onClick={() => setSelected(null)}>✕</button>
-              <span className="ticket-eyebrow">ADMIT ONE</span>
-              <h2>{selected.eventTitle || selected.eventId}</h2>
-              {selected.eventDate && (
-                <p className="event-meta">
-                  {new Date(selected.eventDate).toLocaleDateString('en-GB', {weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'})}
-                  {selected.eventTime && ` at ${selected.eventTime}`}
-                </p>
-              )}
-              <div className="ticket-qr">
-                <QRCodeSVG value={selected.ticketId} size={220} marginSize={4} />
-              </div>
-              <code className="ticket-id">{selected.ticketId}</code>
-              <div className={`ticket-status ${selected.checkedInAt ? 'admitted' : ''}`}>
-                {selected.checkedInAt ? (
-                  <>
-                    <strong>✓ Checked in</strong>
-                    <p>{selected.checkInGate} · {new Date(selected.checkedInAt).toLocaleString()}</p>
-                  </>
-                ) : (
-                  <>
-                    <strong>Ready for entry</strong>
-                    <p>Show this QR code or ticket ID at the gate.</p>
-                  </>
-                )}
-              </div>
-              <div className="ticket-actions">
-                <button className="btn btn-secondary" onClick={() => window.print()}>Print</button>
-                <Link to={`/register/${selected.eventId}`} className="btn btn-secondary">View event</Link>
+              <button className="modal-close" aria-label="Close ticket" onClick={() => setSelected(null)}>✕</button>
+              <div className="ticket-pass" style={{width: '100%', maxWidth: 360}}>
+                <div className="ticket-pass-header">
+                  <div>
+                    <span className="ticket-eyebrow">Admit One</span>
+                    <p className="ticket-pass-title">{selected.eventTitle || selected.eventId}</p>
+                  </div>
+                  <span className={`badge ${selected.checkedInAt ? 'badge-success' : 'badge-info'}`}>
+                    {selected.checkedInAt ? 'Checked in' : 'Valid'}
+                  </span>
+                </div>
+                <div className="ticket-pass-body">
+                  {selected.eventDate && (
+                    <p className="event-meta" style={{fontSize: '.85rem'}}>
+                      {new Date(selected.eventDate).toLocaleDateString('en-GB', {weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'})}
+                      {selected.eventTime && ` · ${selected.eventTime}`}
+                    </p>
+                  )}
+                  <div className="ticket-qr">
+                    <QRCodeSVG value={selected.ticketId} size={200} marginSize={2} />
+                  </div>
+                  <code className="ticket-id">{selected.ticketId}</code>
+                  <div className={`ticket-status ${selected.checkedInAt ? 'admitted' : ''}`}>
+                    {selected.checkedInAt ? (
+                      <>
+                        <strong>Checked in</strong>
+                        <p>{selected.checkInGate} · {new Date(selected.checkedInAt).toLocaleString()}</p>
+                      </>
+                    ) : (
+                      <>
+                        <strong>Ready for entry</strong>
+                        <p>Show this QR code or ticket ID at the gate.</p>
+                      </>
+                    )}
+                  </div>
+                </div>
+                <div className="ticket-pass-footer">
+                  <button className="btn btn-secondary btn-sm" onClick={() => window.print()}>Print</button>
+                  <Link to={`/register/${selected.eventId}`} className="btn btn-secondary btn-sm">View event</Link>
+                </div>
               </div>
             </div>
           </div>

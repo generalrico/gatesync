@@ -5,6 +5,7 @@ import { useAuth } from '../context/AuthContext';
 import type { Event, Registration } from '../types';
 import type { ApiError } from '../api';
 import QRScanPanel from '../components/QRScanPanel';
+import { GateOpenSVG, GateClosedSVG, WarningIcon } from '../components/GsIcons';
 
 type CheckInResult = {
   registration: Registration & { name: string };
@@ -135,18 +136,23 @@ export default function StaffCheckinPage() {
 
         {/* Result display */}
         {result && (
-          <div className={`checkin-result card ${result.alreadyCheckedIn ? 'result-warning' : 'result-success'}`}>
-            <div className="result-icon">{result.alreadyCheckedIn ? '⚠️' : '✓'}</div>
+          <div role="status" className={`checkin-result card ${result.alreadyCheckedIn ? 'result-warning' : 'result-success'}`}>
+            <div className="result-icon">
+              {result.alreadyCheckedIn
+                ? <GateClosedSVG />
+                : <GateOpenSVG />
+              }
+            </div>
             <div className="result-info">
               <strong className="result-name">{result.registration.name}</strong>
               <code className="result-ticket">{result.registration.ticketId}</code>
               {result.alreadyCheckedIn ? (
-                <p className="result-status">
+                <p className={`result-status warning-text`}>
                   Already checked in · {result.registration.checkInGate} · {result.registration.checkedInAt ? new Date(result.registration.checkedInAt).toLocaleString() : ''}
                 </p>
               ) : (
-                <p className="result-status">
-                  ✓ Admitted at {gateName} · {result.registration.checkedInAt ? new Date(result.registration.checkedInAt).toLocaleTimeString() : ''}
+                <p className={`result-status success-text`}>
+                  Checked in at {gateName} · {result.registration.checkedInAt ? new Date(result.registration.checkedInAt).toLocaleTimeString() : ''}
                 </p>
               )}
             </div>
@@ -154,7 +160,15 @@ export default function StaffCheckinPage() {
           </div>
         )}
 
-        {error && <p className="form-error" role="alert">{error}</p>}
+        {error && (
+          <div className="checkin-result result-error card">
+            <div className="result-icon"><WarningIcon size={40} style={{color: 'var(--danger-text)'}} /></div>
+            <div className="result-info">
+              <strong className="result-name" style={{color: 'var(--danger-text)'}}>Not admitted</strong>
+              <p className="result-status" role="alert">{error}</p>
+            </div>
+          </div>
+        )}
 
         {/* QR scan */}
         <div className="card checkin-scanner">
