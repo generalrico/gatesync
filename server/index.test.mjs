@@ -7,15 +7,15 @@ import {createGateSync} from './index.mjs';
 
 // ── Test helpers ──────────────────────────────────────────────────────────────
 
-function makeFixture() {
+async function makeFixture() {
   const folder = mkdtempSync(join(tmpdir(), 'gatesync-'));
   const dbPath = join(folder, 'test.sqlite');
-  const server = createGateSync({dbPath});
+  const server = await createGateSync({dbPath});
   return {server, folder, dbPath};
 }
 
 async function withServer(fn) {
-  const {server, folder} = makeFixture();
+  const {server, folder} = await makeFixture();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
 

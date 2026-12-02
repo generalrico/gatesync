@@ -1,97 +1,94 @@
 # GateSync — Start here
 
-GateSync is a multi-event registration and check-in platform. Organisers create events and
-invite gate staff. Attendees register and receive QR tickets. Gate staff scan tickets at the
-door. All changes appear live across every connected browser tab.
+GateSync is a multi-event registration and check-in platform. Organisers create events,
+invite gate staff, and share registration links. Attendees register and receive QR tickets.
+Gate staff scan or type ticket IDs at the door.
 
 ## Requirements
 
 - **Node.js 22.13 or later** (Node 24 LTS recommended). Check: `node --version`
 - **npm** (bundled with Node).
 
-## First-time setup
+---
 
-Open a terminal, change into the `GateSync` folder, then run:
+## Local development (SQLite)
+
+No database setup required. SQLite is used automatically when `DATABASE_URL` is absent.
 
 ```powershell
 cd "C:\Users\USER\OneDrive\Desktop\updated GS\GateSync"
 npm.cmd ci
-```
-
-No `.env` file is required to run locally — the server starts without one.
-If you want to customise the database path or enable secure cookies for HTTPS
-hosting, copy `.env.example` to `.env` and edit it:
-
-```powershell
-copy .env.example .env
-```
-
-## Run in development
-
-```powershell
 npm.cmd run dev
 ```
 
 Open the URL printed in the terminal (usually **http://127.0.0.1:5173**).
 
-The dev server proxies API calls to the backend at port 3001.
+---
 
-## Run the production build locally
+## Production on Render + Neon PostgreSQL
+
+### 1 — Add `DATABASE_URL` to your `.env`
+
+Copy `.env.example` to `.env`:
+
+```powershell
+copy .env.example .env
+```
+
+Open `.env` in a text editor and add your Neon connection string:
+
+```
+DATABASE_URL=postgres://user:password@host/dbname?sslmode=require
+GATESYNC_SECURE_COOKIES=1
+```
+
+**Keep `.env` out of source control.** It is already listed in `.gitignore`.
+
+Do not add `DATABASE_URL` to `vite.config.ts` or any frontend file — it must
+stay server-side only.
+
+### 2 — Test the connection locally
 
 ```powershell
 npm.cmd run build
 npm.cmd start
 ```
 
-Open **http://localhost:3001**.
+If `DATABASE_URL` is set and valid, the server will connect to Neon and print
+`GateSync ready on port 3001`. If the URL is wrong or Neon is unreachable, it
+will print a clear error and exit — it will not fall back to SQLite silently.
 
-## How to use the platform
+Open **http://localhost:3001** to verify the app works end-to-end.
 
-### Organiser flow
+### 3 — Deploy to Render
 
-1. Open the app, click **Organise an event**, and create an account.
-2. Click **+ New event** and fill in the event details.
-3. From the event's **Manage** page, copy the **registration link** and share it
-   with attendees.
-4. To add gate staff: click **Create invite link** on the Manage page, copy the
-   link, and send it to your staff member.
+1. Push your code to GitHub (without `.env`).
+2. On Render, create a **Web Service** from the repository.
+3. Set the build command: `npm ci && npm run build`
+4. Set the start command: `npm start`
+5. Add environment variables in the Render dashboard:
+   - `DATABASE_URL` — your Neon connection string
+   - `GATESYNC_SECURE_COOKIES` → `1`
+   - `PORT` → Render sets this automatically; leave it unset or Render will override it.
+6. Deploy. Tables are created automatically on first startup.
 
-### Attendee flow
+### 4 — PostgreSQL integration tests
 
-1. Open the registration link the organiser shared.
-2. Click **Create account & register** (or sign in if you already have an account).
-3. Your QR ticket appears immediately. Tap it from **My tickets** at any time.
-4. At the event, show the QR code or ticket ID at the gate.
+Run these against a **dedicated test database** (not your production database):
 
-### Gate staff flow
+```powershell
+$env:GATESYNC_TEST_DATABASE_URL="postgres://user:password@host/testdb?sslmode=require"
+npm.cmd run test:pg
+```
 
-1. Open the staff invitation link the organiser sent you.
-2. Create an account (or sign in), then accept the invitation.
-3. You are taken to the **Check-in screen** for that event.
-4. Enter your gate name, then use the camera or type a ticket ID to check guests in.
+Each test run uses unique email addresses so it is safe to run repeatedly.
+No tables are dropped; test rows accumulate but do not affect production data.
 
-## Testing with two separate browser sessions
+---
 
-The simplest way is to use two different browsers, or one normal and one
-private/incognito window (private windows have separate cookies):
+## Run all tests
 
-**Session A — Organiser**
-1. Open Chrome (normal window) and go to `http://127.0.0.1:5173`.
-2. Sign up as an organiser, create an event, copy the registration link.
-3. On the event Manage page, create a staff invite link.
-
-**Session B — Attendee or Staff**
-1. Open Edge (or a Chrome incognito window).
-2. Paste the registration link to register as an attendee.
-   — OR — paste the staff invite link, create an account, accept the invitation.
-3. For staff: go to the check-in screen and scan the attendee's ticket.
-
-Watch the organiser's Manage page and the attendee's ticket page update live
-(within about one second) when a check-in happens.
-
-## Run tests
-
-**Server tests** (Node built-in test runner, no browser needed):
+**Server tests** (SQLite, no database setup needed):
 
 ```powershell
 npm.cmd run test:server
@@ -103,35 +100,50 @@ npm.cmd run test:server
 npm.cmd test -- --run
 ```
 
-Both test suites should pass with no failures before you use the platform.
+**PostgreSQL integration tests** (requires `GATESYNC_TEST_DATABASE_URL`):
+
+```powershell
+$env:GATESYNC_TEST_DATABASE_URL="postgres://..."
+npm.cmd run test:pg
+```
+
+---
+
+## Testing with two separate browser sessions
+
+Open two different browsers (or one normal + one private window):
+
+**Window A — Organiser**
+1. Go to `http://127.0.0.1:5173` (dev) or `http://localhost:3001` (production build).
+2. Sign up as an organiser, create an event, copy the registration link.
+3. On the Manage page, click **Create invite link** and copy the staff invite link.
+
+**Window B — Attendee or Staff**
+1. Paste the registration link → create an attendee account → register.
+   — OR — paste the staff invite link → create an organiser account → accept.
+2. For staff: go to the check-in screen, enter a gate name, and check in the attendee.
+
+Watch the Manage page (Window A) and the attendee ticket (Window B) update live
+when a check-in happens.
+
+---
 
 ## What is included
 
-- Full account system with PBKDF2 password hashing and server-side sessions.
-- Organiser dashboard: create, edit, and manage multiple events.
-- Per-event shareable registration links.
-- Attendee accounts with QR ticket display and live status updates.
-- Staff invitation system with expiry and revocation.
+- Full account system (PBKDF2 password hashing, HttpOnly session cookies).
+- Organiser dashboard: create, edit, open/close registration for multiple events.
+- Per-event shareable registration links (`/register/:eventId`).
+- Attendee accounts with QR ticket display and live status updates (SSE).
+- Staff invitation links with 7-day expiry and owner revocation.
 - Gate check-in screen: camera QR scan, manual ID entry, live check-in feed.
-- Atomic simultaneous check-in prevention enforced in SQLite.
-- Server-sent events (SSE) for real-time updates across all connected clients.
-- SQLite persistence with WAL mode and foreign keys.
+- Atomic simultaneous check-in prevention (single SQL `UPDATE … WHERE checkedInAt IS NULL`).
+- Capacity-safe registration via `SELECT … FOR UPDATE` transaction (PostgreSQL) or
+  serialised SQLite writes.
+- PostgreSQL support via the `pg` package; SQLite used automatically for local dev.
+- Safe schema creation (`CREATE TABLE IF NOT EXISTS`) — existing data is never deleted.
 
-## Production hosting notes
+## Limitations
 
-Deploy as a Node app:
-- Build command: `npm ci && npm run build`
-- Start command: `npm start`
-- Set `GATESYNC_SECURE_COOKIES=1` when behind HTTPS.
-- Set `GATESYNC_DB_PATH` to a path on a persistent disk so data survives redeployments.
-- Run a single Node process (SSE subscriptions are in-process).
-
-## Limitations in this version
-
-- No email delivery. Attendees access their tickets by signing in to the platform.
-- Fully disconnected (offline) operation is not supported; a live server connection
-  is required for registration and check-in.
-- The old offline demo screens (IndexedDB, fictional guests, QR exchange between gates)
-  have been removed from the main navigation. Their source files remain in
-  `src/screens/CheckInScreen.tsx`, `src/screens/ExchangeScreen.tsx`, etc.
-  for reference but are no longer routed.
+- No email delivery. Attendees access tickets by signing in.
+- Offline operation is not supported; a live server is required.
+- Sessions are stored in memory — a server restart logs everyone out.

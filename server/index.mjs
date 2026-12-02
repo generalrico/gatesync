@@ -1,9 +1,9 @@
 import {createServer} from 'node:http';
-import {DatabaseSync} from 'node:sqlite';
 import {randomBytes, createHash, timingSafeEqual, pbkdf2Sync} from 'node:crypto';
-import {mkdirSync, readFileSync, existsSync} from 'node:fs';
+import {readFileSync, existsSync} from 'node:fs';
 import {resolve, dirname, extname, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {createDb} from './db.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -11,10 +11,6 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 function secret() { return randomBytes(24).toString('hex'); }
 function hex(value) { return createHash('sha256').update(value).digest('hex'); }
-function safeEqual(a, b) {
-  const ba = Buffer.from(hex(a)); const bb = Buffer.from(hex(b));
-  return timingSafeEqual(ba, bb);
-}
 function hashPassword(password, salt) {
   return pbkdf2Sync(password, salt, 310000, 32, 'sha256').toString('hex');
 }
@@ -27,59 +23,6 @@ function verifyPassword(password, stored) {
   if (!salt || !hash) return false;
   const candidate = hashPassword(password, salt);
   return timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(candidate, 'hex'));
-}
-
-// ── Database setup ────────────────────────────────────────────────────────────
-
-function setupDatabase(db) {
-  db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`);
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      userId      TEXT PRIMARY KEY,
-      name        TEXT NOT NULL,
-      email       TEXT NOT NULL UNIQUE COLLATE NOCASE,
-      passwordHash TEXT NOT NULL,
-      role        TEXT NOT NULL CHECK(role IN ('organiser','attendee')),
-      createdAt   TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS events (
-      eventId     TEXT PRIMARY KEY,
-      organiserId TEXT NOT NULL REFERENCES users(userId),
-      title       TEXT NOT NULL,
-      description TEXT NOT NULL DEFAULT '',
-      date        TEXT NOT NULL,
-      time        TEXT NOT NULL DEFAULT '',
-      venue       TEXT NOT NULL DEFAULT '',
-      capacity    INTEGER NOT NULL DEFAULT 100,
-      regOpen     INTEGER NOT NULL DEFAULT 1,
-      createdAt   TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS registrations (
-      regId       TEXT PRIMARY KEY,
-      eventId     TEXT NOT NULL REFERENCES events(eventId),
-      userId      TEXT NOT NULL REFERENCES users(userId),
-      ticketId    TEXT NOT NULL UNIQUE,
-      checkedInAt TEXT,
-      checkInGate TEXT,
-      checkInStaff TEXT,
-      registeredAt TEXT NOT NULL,
-      UNIQUE(eventId, userId)
-    );
-    CREATE TABLE IF NOT EXISTS staff_invites (
-      token       TEXT PRIMARY KEY,
-      eventId     TEXT NOT NULL REFERENCES events(eventId),
-      createdBy   TEXT NOT NULL REFERENCES users(userId),
-      expiresAt   TEXT NOT NULL,
-      usedBy      TEXT REFERENCES users(userId),
-      revokedAt   TEXT
-    );
-    CREATE TABLE IF NOT EXISTS event_staff (
-      eventId     TEXT NOT NULL REFERENCES events(eventId),
-      userId      TEXT NOT NULL REFERENCES users(userId),
-      addedAt     TEXT NOT NULL,
-      PRIMARY KEY(eventId, userId)
-    );
-  `);
 }
 
 // ── SSE broker ────────────────────────────────────────────────────────────────
@@ -106,17 +49,17 @@ class SSEBroker {
 
 // ── Main factory ──────────────────────────────────────────────────────────────
 
-export function createGateSync({
-  dbPath = resolve(root, 'data/gatesync.sqlite'),
+export async function createGateSync({
+  databaseUrl,
+  dbPath,
   secureCookies = false,
 } = {}) {
-  if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), {recursive: true});
-  const db = new DatabaseSync(dbPath);
-  setupDatabase(db);
+  const db = await createDb({databaseUrl, dbPath});
+  await db.setup();
 
   const sessions = new Map(); // sessionId → {userId, role, expiresAt}
-  const limits = new Map();
-  const sse = new SSEBroker();
+  const limits   = new Map();
+  const sse      = new SSEBroker();
 
   // ── Session helpers ─────────────────────────────────────────────────────────
 
@@ -143,7 +86,7 @@ export function createGateSync({
 
   // ── Request utilities ───────────────────────────────────────────────────────
 
-  function throttle(limits, kind, ip, max) {
+  function throttle(kind, ip, max) {
     const key = kind + ip;
     const now = Date.now();
     const cur = limits.get(key);
@@ -199,24 +142,62 @@ export function createGateSync({
     }
   }
 
-  // ── Route handlers ──────────────────────────────────────────────────────────
+  // ── Shared projection helpers ───────────────────────────────────────────────
+
+  async function publicEvent(ev) {
+    if (!ev) return null;
+    const regRow      = await db.get(`SELECT COUNT(*) AS c FROM registrations WHERE "eventId"=$1`, [ev.eventId]);
+    const checkinRow  = await db.get(`SELECT COUNT(*) AS c FROM registrations WHERE "eventId"=$1 AND "checkedInAt" IS NOT NULL`, [ev.eventId]);
+    const registeredCount = Number(regRow?.c ?? 0);
+    const checkedInCount  = Number(checkinRow?.c ?? 0);
+    return {
+      eventId: ev.eventId,
+      organiserId: ev.organiserId,
+      title: ev.title,
+      description: ev.description,
+      date: ev.date,
+      time: ev.time,
+      venue: ev.venue,
+      capacity: ev.capacity,
+      regOpen: Boolean(ev.regOpen),
+      registeredCount,
+      checkedInCount,
+      remaining: ev.capacity - registeredCount,
+      createdAt: ev.createdAt,
+    };
+  }
+
+  function publicReg(reg) {
+    return {
+      regId:        reg.regId,
+      eventId:      reg.eventId,
+      userId:       reg.userId,
+      ticketId:     reg.ticketId,
+      registeredAt: reg.registeredAt,
+      checkedInAt:  reg.checkedInAt  ?? null,
+      checkInGate:  reg.checkInGate  ?? null,
+      checkInStaff: reg.checkInStaff ?? null,
+    };
+  }
+
+  // ── HTTP server ─────────────────────────────────────────────────────────────
 
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://localhost');
+    const url  = new URL(req.url, 'http://localhost');
     const send = (status, data) => {
       if (!res.headersSent) res.writeHead(status, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'});
       res.end(JSON.stringify(data));
     };
 
     try {
+      // ── Static files ────────────────────────────────────────────────────────
       if (!url.pathname.startsWith('/api/')) {
-        // Serve static files
         if (!['GET', 'HEAD'].includes(req.method)) return send(405, {error: 'Method not allowed.'});
         const dist = resolve(root, 'dist');
         let target = resolve(dist, '.' + decodeURIComponent(url.pathname));
         if (!target.startsWith(dist + sep)) target = resolve(dist, 'index.html');
         if (!existsSync(target) || !extname(target)) target = resolve(dist, 'index.html');
-        const types = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.ico': 'image/x-icon'};
+        const types = {'.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.png':'image/png','.webmanifest':'application/manifest+json','.ico':'image/x-icon'};
         const bytes = readFileSync(target);
         res.writeHead(200, {'Content-Type': types[extname(target)] || 'application/octet-stream', 'Cache-Control': extname(target) === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer'});
         res.end(req.method === 'HEAD' ? undefined : bytes);
@@ -229,24 +210,27 @@ export function createGateSync({
       if (req.method === 'POST' || req.method === 'PUT') body = await readBody(req);
 
       const session = getSession(req);
-      const ip = req.socket.remoteAddress || 'unknown';
-      const path = url.pathname;
+      const ip      = req.socket.remoteAddress || 'unknown';
+      const path    = url.pathname;
 
-      // ── Auth ──────────────────────────────────────────────────────────────
+      // ── Auth ───────────────────────────────────────────────────────────────
 
       if (req.method === 'POST' && path === '/api/auth/signup') {
-        throttle(limits, 'signup', ip, 10);
-        const name = str(body, 'name', 100);
-        const email = str(body, 'email', 254).toLowerCase();
+        throttle('signup', ip, 10);
+        const name     = str(body, 'name', 100);
+        const email    = str(body, 'email', 254).toLowerCase();
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'Enter a valid email address.');
-        const role = body.role === 'organiser' ? 'organiser' : 'attendee';
+        const role     = body.role === 'organiser' ? 'organiser' : 'attendee';
         const password = str(body, 'password', 1024);
         if (password.length < 8) fail(400, 'Password must be at least 8 characters.');
         const userId = 'USR-' + secret();
         try {
-          db.prepare('INSERT INTO users (userId,name,email,passwordHash,role,createdAt) VALUES (?,?,?,?,?,?)').run(userId, name, email, newPasswordHash(password), role, new Date().toISOString());
+          await db.run(
+            `INSERT INTO users ("userId","name","email","passwordHash","role","createdAt") VALUES ($1,$2,$3,$4,$5,$6)`,
+            [userId, name, email, newPasswordHash(password), role, new Date().toISOString()],
+          );
         } catch (err) {
-          if (String(err).includes('UNIQUE')) fail(409, 'An account with this email already exists.');
+          if (String(err).includes('unique') || String(err).includes('UNIQUE')) fail(409, 'An account with this email already exists.');
           throw err;
         }
         createSession(res, userId, role);
@@ -254,10 +238,10 @@ export function createGateSync({
       }
 
       if (req.method === 'POST' && path === '/api/auth/login') {
-        throttle(limits, 'login', ip, 15);
-        const email = str(body, 'email', 254).toLowerCase();
+        throttle('login', ip, 15);
+        const email    = str(body, 'email', 254).toLowerCase();
         const password = str(body, 'password', 1024);
-        const user = db.prepare('SELECT * FROM users WHERE email=?').get(email);
+        const user     = await db.get(`SELECT * FROM users WHERE LOWER("email")=$1`, [email]);
         if (!user || !verifyPassword(password, user.passwordHash)) fail(401, 'Email or password is incorrect.');
         createSession(res, user.userId, user.role);
         return send(200, {user: {userId: user.userId, name: user.name, email: user.email, role: user.role}});
@@ -270,230 +254,312 @@ export function createGateSync({
 
       if (req.method === 'GET' && path === '/api/auth/me') {
         if (!session) return send(200, {user: null});
-        const user = db.prepare('SELECT userId,name,email,role FROM users WHERE userId=?').get(session.userId);
-        return send(200, {user: user || null});
+        const user = await db.get(`SELECT "userId","name","email","role" FROM users WHERE "userId"=$1`, [session.userId]);
+        return send(200, {user: user ?? null});
       }
 
-      // ── Events (organiser) ────────────────────────────────────────────────
+      // ── Events (organiser) ─────────────────────────────────────────────────
 
       if (req.method === 'POST' && path === '/api/events') {
         if (!session || session.role !== 'organiser') fail(403, 'Organiser account required.');
-        const title = str(body, 'title', 200);
+        const title       = str(body, 'title', 200);
         const description = optStr(body, 'description', 2000);
-        const date = str(body, 'date', 20);
+        const date        = str(body, 'date', 20);
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) fail(400, 'Date must be YYYY-MM-DD.');
-        const time = optStr(body, 'time', 10);
-        const venue = optStr(body, 'venue', 300);
+        const time     = optStr(body, 'time', 10);
+        const venue    = optStr(body, 'venue', 300);
         const capacity = intField(body, 'capacity', 1, 1000000);
-        const eventId = 'EVT-' + secret();
-        db.prepare('INSERT INTO events (eventId,organiserId,title,description,date,time,venue,capacity,regOpen,createdAt) VALUES (?,?,?,?,?,?,?,?,1,?)').run(eventId, session.userId, title, description, date, time, venue, capacity, new Date().toISOString());
-        const ev = db.prepare('SELECT * FROM events WHERE eventId=?').get(eventId);
-        return send(201, {event: publicEvent(ev, db)});
+        const eventId  = 'EVT-' + secret();
+        await db.run(
+          `INSERT INTO events ("eventId","organiserId","title","description","date","time","venue","capacity","regOpen","createdAt")
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,TRUE,$9)`,
+          [eventId, session.userId, title, description, date, time, venue, capacity, new Date().toISOString()],
+        );
+        const ev = await db.get(`SELECT * FROM events WHERE "eventId"=$1`, [eventId]);
+        return send(201, {event: await publicEvent(ev)});
       }
 
       if (req.method === 'GET' && path === '/api/events') {
         if (!session || session.role !== 'organiser') fail(403, 'Organiser account required.');
-        const owned = db.prepare('SELECT e.* FROM events e WHERE e.organiserId=?').all(session.userId);
-        const staffed = db.prepare('SELECT e.* FROM events e JOIN event_staff s ON s.eventId=e.eventId WHERE s.userId=?').all(session.userId);
+        const owned   = await db.all(`SELECT e.* FROM events e WHERE e."organiserId"=$1`, [session.userId]);
+        const staffed = await db.all(
+          `SELECT e.* FROM events e JOIN event_staff s ON s."eventId"=e."eventId" WHERE s."userId"=$1`,
+          [session.userId],
+        );
         const seen = new Set();
-        const events = [...owned, ...staffed].filter(e => { if (seen.has(e.eventId)) return false; seen.add(e.eventId); return true; });
-        return send(200, {events: events.map(e => publicEvent(e, db))});
+        const evs  = [...owned, ...staffed].filter(e => { if (seen.has(e.eventId)) return false; seen.add(e.eventId); return true; });
+        return send(200, {events: await Promise.all(evs.map(e => publicEvent(e)))});
       }
 
+      // ── Per-event routes ───────────────────────────────────────────────────
+
       const evtMatch = path.match(/^\/api\/events\/([^/]+)(\/.+)?$/);
-      const eventId = evtMatch?.[1];
-      const subPath = evtMatch?.[2] || '';
+      const eventId  = evtMatch?.[1];
+      const subPath  = evtMatch?.[2] ?? '';
 
       if (eventId) {
-        const ev = db.prepare('SELECT * FROM events WHERE eventId=?').get(eventId);
+        const ev = await db.get(`SELECT * FROM events WHERE "eventId"=$1`, [eventId]);
 
-        // Public event info (no auth needed for registration page)
+        // Public event info — no auth required
         if (req.method === 'GET' && subPath === '') {
           if (!ev) fail(404, 'Event not found.');
-          const reg = session ? db.prepare('SELECT * FROM registrations WHERE eventId=? AND userId=?').get(eventId, session.userId) : null;
-          return send(200, {event: publicEvent(ev, db), registration: reg ? publicReg(reg) : null});
+          const reg = session
+            ? await db.get(`SELECT * FROM registrations WHERE "eventId"=$1 AND "userId"=$2`, [eventId, session.userId])
+            : null;
+          return send(200, {event: await publicEvent(ev), registration: reg ? publicReg(reg) : null});
         }
 
-        // All routes below need auth
         if (!session) fail(401, 'Sign in to continue.');
 
-        const isOwner = ev && ev.organiserId === session.userId;
-        const isStaff = ev && db.prepare('SELECT 1 FROM event_staff WHERE eventId=? AND userId=?').get(eventId, session.userId);
-        const canManage = isOwner || (session.role === 'organiser' && isStaff);
+        const isOwner  = ev && ev.organiserId === session.userId;
+        const staffRow = ev ? await db.get(`SELECT 1 FROM event_staff WHERE "eventId"=$1 AND "userId"=$2`, [eventId, session.userId]) : null;
+        const isStaff  = !!staffRow;
+        const canManage  = isOwner || (session.role === 'organiser' && isStaff);
         const canCheckin = isOwner || isStaff;
 
+        // PUT /api/events/:id — edit event
         if (req.method === 'PUT' && subPath === '') {
           if (!ev) fail(404, 'Event not found.');
           if (!canManage) fail(403, 'You do not have permission to edit this event.');
-          const title = str(body, 'title', 200);
+          const title       = str(body, 'title', 200);
           const description = optStr(body, 'description', 2000);
-          const date = str(body, 'date', 20);
+          const date        = str(body, 'date', 20);
           if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) fail(400, 'Date must be YYYY-MM-DD.');
-          const time = optStr(body, 'time', 10);
-          const venue = optStr(body, 'venue', 300);
+          const time     = optStr(body, 'time', 10);
+          const venue    = optStr(body, 'venue', 300);
           const capacity = intField(body, 'capacity', 1, 1000000);
-          const regOpen = body.regOpen === true || body.regOpen === 1 ? 1 : 0;
-          db.prepare('UPDATE events SET title=?,description=?,date=?,time=?,venue=?,capacity=?,regOpen=? WHERE eventId=?').run(title, description, date, time, venue, capacity, regOpen, eventId);
-          const updated = db.prepare('SELECT * FROM events WHERE eventId=?').get(eventId);
-          sse.publish(eventId, 'event-updated', {event: publicEvent(updated, db)});
-          return send(200, {event: publicEvent(updated, db)});
+          const regOpen  = body.regOpen === true || body.regOpen === 1;
+          await db.run(
+            `UPDATE events SET "title"=$1,"description"=$2,"date"=$3,"time"=$4,"venue"=$5,"capacity"=$6,"regOpen"=$7 WHERE "eventId"=$8`,
+            [title, description, date, time, venue, capacity, regOpen, eventId],
+          );
+          const updated = await db.get(`SELECT * FROM events WHERE "eventId"=$1`, [eventId]);
+          sse.publish(eventId, 'event-updated', {event: await publicEvent(updated)});
+          return send(200, {event: await publicEvent(updated)});
         }
 
+        // GET /api/events/:id/registrations
         if (req.method === 'GET' && subPath === '/registrations') {
           if (!ev) fail(404, 'Event not found.');
           if (!canManage) fail(403, 'You do not have permission to view registrations.');
-          const regs = db.prepare(`SELECT r.*, u.name, u.email FROM registrations r JOIN users u ON u.userId=r.userId WHERE r.eventId=? ORDER BY r.registeredAt DESC`).all(eventId);
-          const total = regs.length;
+          const regs = await db.all(
+            `SELECT r.*,u."name",u."email" FROM registrations r JOIN users u ON u."userId"=r."userId"
+             WHERE r."eventId"=$1 ORDER BY r."registeredAt" DESC`,
+            [eventId],
+          );
+          const total     = regs.length;
           const checkedIn = regs.filter(r => r.checkedInAt).length;
           return send(200, {registrations: regs.map(r => ({...publicReg(r), name: r.name, email: r.email})), total, checkedIn, remaining: total - checkedIn});
         }
 
+        // POST /api/events/:id/register
         if (req.method === 'POST' && subPath === '/register') {
           if (!ev) fail(404, 'Event not found.');
           if (session.role !== 'attendee') fail(403, 'Use an attendee account to register for events.');
           if (!ev.regOpen) fail(409, 'Registration for this event is closed.');
-          // Atomic capacity check + insert
-          const existing = db.prepare('SELECT 1 FROM registrations WHERE eventId=? AND userId=?').get(eventId, session.userId);
+
+          const existing = await db.get(
+            `SELECT 1 FROM registrations WHERE "eventId"=$1 AND "userId"=$2`, [eventId, session.userId],
+          );
           if (existing) fail(409, 'You are already registered for this event.');
-          const regId = 'REG-' + secret();
+
+          const regId    = 'REG-' + secret();
           const ticketId = 'TKT-' + randomBytes(12).toString('hex').toUpperCase();
+          const now      = new Date().toISOString();
+
+          // Atomic capacity-checked insert inside a transaction.
+          // The SELECT ... FOR UPDATE on the events row serialises concurrent
+          // registrations so the capacity check and insert are indivisible.
+          let reg;
           try {
-            db.prepare(`
-              INSERT INTO registrations (regId,eventId,userId,ticketId,registeredAt)
-              SELECT ?,?,?,?,?
-              WHERE (SELECT COUNT(*) FROM registrations WHERE eventId=?) < (SELECT capacity FROM events WHERE eventId=?)
-            `).run(regId, eventId, session.userId, ticketId, new Date().toISOString(), eventId, eventId);
+            reg = await db.transaction(async tx => {
+              // Lock the event row for the duration of this transaction (pg: FOR UPDATE; SQLite: implicit write lock)
+              const lockedEv = db.dialect === 'pg'
+                ? await tx.get(`SELECT "capacity" FROM events WHERE "eventId"=$1 FOR UPDATE`, [eventId])
+                : await tx.get(`SELECT "capacity" FROM events WHERE "eventId"=$1`, [eventId]);
+              if (!lockedEv) return null;
+
+              const countRow = await tx.get(
+                `SELECT COUNT(*) AS c FROM registrations WHERE "eventId"=$1`, [eventId],
+              );
+              const count = Number(countRow?.c ?? 0);
+              if (count >= lockedEv.capacity) return null; // full
+
+              await tx.run(
+                `INSERT INTO registrations ("regId","eventId","userId","ticketId","registeredAt") VALUES ($1,$2,$3,$4,$5)`,
+                [regId, eventId, session.userId, ticketId, now],
+              );
+              return tx.get(`SELECT * FROM registrations WHERE "regId"=$1`, [regId]);
+            });
           } catch (err) {
-            if (String(err).includes('UNIQUE')) fail(409, 'You are already registered for this event.');
+            if (String(err).includes('unique') || String(err).includes('UNIQUE')) fail(409, 'You are already registered for this event.');
             throw err;
           }
-          const reg = db.prepare('SELECT * FROM registrations WHERE regId=?').get(regId);
           if (!reg) fail(409, 'The event is now full. No more registrations are available.');
-          const user = db.prepare('SELECT name,email FROM users WHERE userId=?').get(session.userId);
-          sse.publish(eventId, 'registration', {registration: {...publicReg(reg), name: user.name, email: user.email}});
+          const user = await db.get(`SELECT "name","email" FROM users WHERE "userId"=$1`, [session.userId]);
+          sse.publish(eventId, 'registration', {registration: {...publicReg(reg), name: user?.name ?? '', email: user?.email ?? ''}});
           return send(201, {registration: publicReg(reg)});
         }
 
+        // POST /api/events/:id/checkin
         if (req.method === 'POST' && subPath === '/checkin') {
           if (!ev) fail(404, 'Event not found.');
           if (!canCheckin) fail(403, 'You are not authorised to check in guests at this event.');
-          throttle(limits, 'checkin', ip, 600);
-          const ticketId = str(body, 'ticketId', 100).toUpperCase();
-          const gateName = str(body, 'gateName', 50);
-          const staffName = session ? (db.prepare('SELECT name FROM users WHERE userId=?').get(session.userId)?.name || 'Staff') : 'Staff';
-          // Verify ticket belongs to this event
-          const reg = db.prepare('SELECT * FROM registrations WHERE ticketId=?').get(ticketId);
+          throttle('checkin', ip, 600);
+          const ticketId  = str(body, 'ticketId', 100).toUpperCase();
+          const gateName  = str(body, 'gateName', 50);
+          const staffUser = await db.get(`SELECT "name" FROM users WHERE "userId"=$1`, [session.userId]);
+          const staffName = staffUser?.name ?? 'Staff';
+
+          const reg = await db.get(`SELECT * FROM registrations WHERE "ticketId"=$1`, [ticketId]);
           if (!reg) fail(404, 'Ticket not found.');
           if (reg.eventId !== eventId) fail(409, 'This ticket is for a different event.');
-          // Atomic check-in: UPDATE only where checkedInAt IS NULL
-          const changed = db.prepare('UPDATE registrations SET checkedInAt=?,checkInGate=?,checkInStaff=? WHERE ticketId=? AND checkedInAt IS NULL').run(new Date().toISOString(), gateName, staffName, ticketId).changes;
-          const updated = db.prepare('SELECT * FROM registrations WHERE ticketId=?').get(ticketId);
-          const attendeeName = db.prepare('SELECT name FROM users WHERE userId=?').get(updated.userId)?.name || '';
-          const result = {...publicReg(updated), name: attendeeName};
+
+          // Atomic: only one concurrent UPDATE can flip NULL → timestamp
+          const {rowCount: changed} = await db.run(
+            `UPDATE registrations SET "checkedInAt"=$1,"checkInGate"=$2,"checkInStaff"=$3
+             WHERE "ticketId"=$4 AND "checkedInAt" IS NULL`,
+            [new Date().toISOString(), gateName, staffName, ticketId],
+          );
+          const updated       = await db.get(`SELECT * FROM registrations WHERE "ticketId"=$1`, [ticketId]);
+          const attendeeUser  = await db.get(`SELECT "name" FROM users WHERE "userId"=$1`, [updated.userId]);
+          const result        = {...publicReg(updated), name: attendeeUser?.name ?? ''};
           sse.publish(eventId, 'checkin', {registration: result});
-          return send(200, {registration: result, alreadyCheckedIn: !changed});
+          return send(200, {registration: result, alreadyCheckedIn: changed === 0});
         }
 
-        // Staff invitations
+        // POST /api/events/:id/invites — create staff invite
         if (req.method === 'POST' && subPath === '/invites') {
           if (!ev) fail(404, 'Event not found.');
           if (!isOwner) fail(403, 'Only the event owner can create staff invitations.');
-          const token = secret();
+          const token     = secret();
           const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-          db.prepare('INSERT INTO staff_invites (token,eventId,createdBy,expiresAt) VALUES (?,?,?,?)').run(token, eventId, session.userId, expiresAt);
+          await db.run(
+            `INSERT INTO staff_invites ("token","eventId","createdBy","expiresAt") VALUES ($1,$2,$3,$4)`,
+            [token, eventId, session.userId, expiresAt],
+          );
           return send(201, {token, expiresAt});
         }
 
+        // GET /api/events/:id/invites
         if (req.method === 'GET' && subPath === '/invites') {
           if (!ev) fail(404, 'Event not found.');
           if (!isOwner) fail(403, 'Only the event owner can view invitations.');
-          const invites = db.prepare('SELECT i.*,u.name as usedByName FROM staff_invites i LEFT JOIN users u ON u.userId=i.usedBy WHERE i.eventId=? ORDER BY i.expiresAt DESC').all(eventId);
-          return send(200, {invites: invites.map(i => ({token: i.token, expiresAt: i.expiresAt, usedBy: i.usedBy, usedByName: i.usedByName || null, revokedAt: i.revokedAt}))});
+          const invites = await db.all(
+            `SELECT i.*,u."name" AS "usedByName"
+             FROM staff_invites i LEFT JOIN users u ON u."userId"=i."usedBy"
+             WHERE i."eventId"=$1 ORDER BY i."expiresAt" DESC`,
+            [eventId],
+          );
+          return send(200, {invites: invites.map(i => ({token: i.token, expiresAt: i.expiresAt, usedBy: i.usedBy ?? null, usedByName: i.usedByName ?? null, revokedAt: i.revokedAt ?? null}))});
         }
 
+        // DELETE /api/events/:id/invites/:token
         if (req.method === 'DELETE' && subPath.startsWith('/invites/')) {
           if (!ev) fail(404, 'Event not found.');
           if (!isOwner) fail(403, 'Only the event owner can revoke invitations.');
           const token = subPath.split('/')[2];
-          db.prepare('UPDATE staff_invites SET revokedAt=? WHERE token=? AND eventId=?').run(new Date().toISOString(), token, eventId);
+          await db.run(
+            `UPDATE staff_invites SET "revokedAt"=$1 WHERE "token"=$2 AND "eventId"=$3`,
+            [new Date().toISOString(), token, eventId],
+          );
           return send(200, {ok: true});
         }
 
+        // GET /api/events/:id/staff
         if (req.method === 'GET' && subPath === '/staff') {
           if (!ev) fail(404, 'Event not found.');
           if (!isOwner) fail(403, 'Only the event owner can view staff.');
-          const staff = db.prepare('SELECT s.*,u.name,u.email FROM event_staff s JOIN users u ON u.userId=s.userId WHERE s.eventId=?').all(eventId);
+          const staff = await db.all(
+            `SELECT s.*,u."name",u."email" FROM event_staff s JOIN users u ON u."userId"=s."userId" WHERE s."eventId"=$1`,
+            [eventId],
+          );
           return send(200, {staff: staff.map(s => ({userId: s.userId, name: s.name, email: s.email, addedAt: s.addedAt}))});
         }
 
-        // SSE stream for live updates
+        // GET /api/events/:id/stream — SSE
         if (req.method === 'GET' && subPath === '/stream') {
           if (!canCheckin && !canManage) fail(403, 'Not authorised to watch this event.');
           res.writeHead(200, {'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', 'X-Accel-Buffering': 'no'});
           res.write(': connected\n\n');
           sse.subscribe(eventId, res);
-          // Heartbeat every 25 s
           const hb = setInterval(() => { try { res.write(': ping\n\n'); } catch { clearInterval(hb); } }, 25000);
           req.on('close', () => { clearInterval(hb); sse.unsubscribe(eventId, res); });
           return;
         }
       }
 
-      // ── Accept staff invitation ──────────────────────────────────────────
+      // ── Accept staff invitation ────────────────────────────────────────────
 
       if (req.method === 'POST' && path === '/api/invites/accept') {
         if (!session) fail(401, 'Sign in to accept an invitation.');
-        const token = str(body, 'token', 100);
-        const invite = db.prepare('SELECT * FROM staff_invites WHERE token=?').get(token);
+        const token  = str(body, 'token', 100);
+        const invite = await db.get(`SELECT * FROM staff_invites WHERE "token"=$1`, [token]);
         if (!invite) fail(404, 'Invitation not found.');
         if (invite.revokedAt) fail(410, 'This invitation has been revoked.');
         if (invite.expiresAt < new Date().toISOString()) fail(410, 'This invitation has expired.');
-        // Check if already staff
-        const alreadyStaff = db.prepare('SELECT 1 FROM event_staff WHERE eventId=? AND userId=?').get(invite.eventId, session.userId);
+        const alreadyStaff = await db.get(
+          `SELECT 1 FROM event_staff WHERE "eventId"=$1 AND "userId"=$2`, [invite.eventId, session.userId],
+        );
         if (!alreadyStaff) {
-          db.prepare('INSERT INTO event_staff (eventId,userId,addedAt) VALUES (?,?,?)').run(invite.eventId, session.userId, new Date().toISOString());
-          db.prepare('UPDATE staff_invites SET usedBy=? WHERE token=?').run(session.userId, token);
+          await db.run(
+            `INSERT INTO event_staff ("eventId","userId","addedAt") VALUES ($1,$2,$3)`,
+            [invite.eventId, session.userId, new Date().toISOString()],
+          );
+          await db.run(`UPDATE staff_invites SET "usedBy"=$1 WHERE "token"=$2`, [session.userId, token]);
         }
-        const ev = db.prepare('SELECT * FROM events WHERE eventId=?').get(invite.eventId);
-        return send(200, {event: publicEvent(ev, db)});
+        const ev = await db.get(`SELECT * FROM events WHERE "eventId"=$1`, [invite.eventId]);
+        return send(200, {event: await publicEvent(ev)});
       }
 
-      // ── Attendee: my registrations ───────────────────────────────────────
+      // ── Attendee: my registrations ─────────────────────────────────────────
 
       if (req.method === 'GET' && path === '/api/my/registrations') {
         if (!session) fail(401, 'Sign in to view your registrations.');
-        const regs = db.prepare(`SELECT r.*, e.title, e.date, e.time, e.venue FROM registrations r JOIN events e ON e.eventId=r.eventId WHERE r.userId=? ORDER BY e.date ASC`).all(session.userId);
+        const regs = await db.all(
+          `SELECT r.*,e."title",e."date",e."time",e."venue"
+           FROM registrations r JOIN events e ON e."eventId"=r."eventId"
+           WHERE r."userId"=$1 ORDER BY e."date" ASC`,
+          [session.userId],
+        );
         return send(200, {registrations: regs.map(r => ({...publicReg(r), eventTitle: r.title, eventDate: r.date, eventTime: r.time, eventVenue: r.venue}))});
       }
 
-      // ── Ticket status (by ticketId, public) ──────────────────────────────
+      // ── Ticket status ──────────────────────────────────────────────────────
 
       if (req.method === 'GET' && path.startsWith('/api/tickets/')) {
         const ticketId = path.split('/')[3]?.toUpperCase();
         if (!ticketId) fail(400, 'Ticket ID required.');
-        const reg = db.prepare(`SELECT r.*, e.title, e.date, e.time, e.venue, u.name FROM registrations r JOIN events e ON e.eventId=r.eventId JOIN users u ON u.userId=r.userId WHERE r.ticketId=?`).get(ticketId);
+        const reg = await db.get(
+          `SELECT r.*,e."title",e."date",e."time",e."venue",u."name"
+           FROM registrations r
+           JOIN events e ON e."eventId"=r."eventId"
+           JOIN users u ON u."userId"=r."userId"
+           WHERE r."ticketId"=$1`,
+          [ticketId],
+        );
         if (!reg) fail(404, 'Ticket not found.');
-        // Only the ticket owner or event staff/organiser may view full details
-        const canView = session && (session.userId === reg.userId ||
-          db.prepare('SELECT 1 FROM events WHERE eventId=? AND organiserId=?').get(reg.eventId, session.userId) ||
-          db.prepare('SELECT 1 FROM event_staff WHERE eventId=? AND userId=?').get(reg.eventId, session.userId));
+        const canView = session && (
+          session.userId === reg.userId
+          || await db.get(`SELECT 1 FROM events WHERE "eventId"=$1 AND "organiserId"=$2`, [reg.eventId, session.userId])
+          || await db.get(`SELECT 1 FROM event_staff WHERE "eventId"=$1 AND "userId"=$2`, [reg.eventId, session.userId])
+        );
         if (!canView) fail(403, 'Sign in as the ticket holder or event staff to view this ticket.');
         return send(200, {registration: {...publicReg(reg), eventTitle: reg.title, eventDate: reg.date, eventTime: reg.time, eventVenue: reg.venue, name: reg.name}});
       }
 
       send(404, {error: 'Endpoint not found.'});
+
     } catch (err) {
-      const status = err.status || 500;
+      const status  = err.status || 500;
       const message = err.status ? err.message : 'The server could not complete the request. Please try again.';
       if (!err.status) console.error(err);
-      if (!res.headersSent) {
-        res.writeHead(status, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'});
-      }
+      if (!res.headersSent) res.writeHead(status, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'});
       try { res.end(JSON.stringify({error: message})); } catch { /* client disconnected */ }
     }
   });
 
-  // ── Cleanup ──────────────────────────────────────────────────────────────
+  // ── Cleanup ─────────────────────────────────────────────────────────────────
 
   const cleanup = setInterval(() => {
     const now = Date.now();
@@ -501,55 +567,24 @@ export function createGateSync({
     for (const [k, item] of limits) if (item.until <= now) limits.delete(k);
   }, 60_000);
   cleanup.unref();
-  server.on('close', () => { clearInterval(cleanup); db.close(); });
+
+  server.on('close', async () => {
+    clearInterval(cleanup);
+    await db.close().catch(() => {});
+  });
 
   return server;
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-function publicEvent(ev, db) {
-  if (!ev) return null;
-  const registeredCount = db.prepare('SELECT COUNT(*) as c FROM registrations WHERE eventId=?').get(ev.eventId).c;
-  const checkedInCount = db.prepare('SELECT COUNT(*) as c FROM registrations WHERE eventId=? AND checkedInAt IS NOT NULL').get(ev.eventId).c;
-  return {
-    eventId: ev.eventId,
-    organiserId: ev.organiserId,
-    title: ev.title,
-    description: ev.description,
-    date: ev.date,
-    time: ev.time,
-    venue: ev.venue,
-    capacity: ev.capacity,
-    regOpen: !!ev.regOpen,
-    registeredCount,
-    checkedInCount,
-    remaining: ev.capacity - registeredCount,
-    createdAt: ev.createdAt,
-  };
-}
-
-function publicReg(reg) {
-  return {
-    regId: reg.regId,
-    eventId: reg.eventId,
-    userId: reg.userId,
-    ticketId: reg.ticketId,
-    registeredAt: reg.registeredAt,
-    checkedInAt: reg.checkedInAt || null,
-    checkInGate: reg.checkInGate || null,
-    checkInStaff: reg.checkInStaff || null,
-  };
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const server = createGateSync({
-    dbPath: process.env.GATESYNC_DB_PATH,
+  const server = await createGateSync({
+    databaseUrl:  process.env.DATABASE_URL,
+    dbPath:       process.env.GATESYNC_DB_PATH,
     secureCookies: process.env.GATESYNC_SECURE_COOKIES === '1',
   });
   server.listen(Number(process.env.PORT || 3001), '0.0.0.0', () =>
-    console.log(`GateSync ready on port ${process.env.PORT || 3001}`)
+    console.log(`GateSync ready on port ${process.env.PORT || 3001}`),
   );
 }

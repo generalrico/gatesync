@@ -13,12 +13,14 @@
     "test:e2e": "node e2e/check-browser.cjs",
     "start": "node --env-file-if-exists=.env server/index.mjs",
     "dev:server": "node --env-file-if-exists=.env --watch server/index.mjs",
-    "test:server": "node --test server/*.test.mjs",
+    "test:server": "node --test server/index.test.mjs",
+    "test:pg": "node --test server/pg.test.mjs",
     "test:live": "node e2e/live-browser.cjs"
   },
   "dependencies": {
     "html5-qrcode": "^2.3.8",
     "idb": "^8.0.0",
+    "pg": "^8.13.3",
     "qrcode.react": "^4.1.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
